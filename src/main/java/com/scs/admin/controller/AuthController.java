@@ -1,5 +1,6 @@
 package com.scs.admin.controller;
 
+import com.scs.admin.service.routing.RoutingVendorChooser;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.scs.admin.commons.CommonFunctions;
@@ -131,6 +132,9 @@ public class AuthController {
 
     @Autowired
     private SchemeRepository schemeRepository;
+
+    @Autowired
+    private com.scs.admin.service.routing.RoutingVendorChooser routingVendorChooser;
 
     @Autowired
     private VendorRoutingRepository vendorRoutingRepository;
@@ -1520,6 +1524,8 @@ public class AuthController {
                     if (routing != null && routing.getRoutingPriority1() != null) {
                         vendorName = routing.getRoutingPriority1().getVendorName();
                     }
+                    // Payment Vendor Routing: the screen of the account's routing vendor (unchanged otherwise).
+                    vendorName = routingVendorChooser.screenVendorName(subProductId, user.getHierarchyId(), vendorName);
 
                     Map<String, Object> subProductMap = new HashMap<>();
                     subProductMap.put("subProductId", subProductId);
@@ -1531,6 +1537,12 @@ public class AuthController {
                     subProductMap.put("active", subProductEntity.getIsActive());
                     subProductMap.put("blocked", subProductEntity.getIsBlocked());
                     subProductMap.put("isVisible", subProductEntity.getIsVisible());
+                    // Menu Rules (Payment Vendor Routing): hide it when the account has no routing for it.
+                    if (routingVendorChooser.hiddenByMenuRules(subProductId, user.getHierarchyId(), vendorName,
+                            productEntity.getName())) {
+                        subProductMap.put("isVisible", false);
+                        subProductMap.put("hiddenByRouting", true);
+                    }
                     subProductMap.put("isSettlement", subProductEntity.getIsSettlement());
                     subProductMap.put("isScsSubProduct", subProductEntity.getIsScsSubProduct());
 
@@ -1555,6 +1567,9 @@ public class AuthController {
                     product.put("active", productEntity.getActive());
                     product.put("blocked", productEntity.getBlocked());
                     product.put("isVisible", productEntity.getIsVisible());
+                    if (RoutingVendorChooser.allHiddenByMenuRules(entry.getValue())) {
+                        product.put("isVisible", false);
+                    }
 
                     product.put("subProducts", entry.getValue());
 
@@ -1816,6 +1831,9 @@ public class AuthController {
                                 .getVendorName();
             }
 
+            // Payment Vendor Routing: the screen of the account's routing vendor (unchanged otherwise).
+            vendorName = routingVendorChooser.screenVendorName(subProductId, hierarchyId, vendorName);
+
             Map<String, Object> subProductMap =
                     new HashMap<>();
 
@@ -1853,6 +1871,13 @@ public class AuthController {
                     "isVisible",
                     subProductEntity.getIsVisible()
             );
+
+            // Menu Rules (Payment Vendor Routing): hide it when the account has no routing for it.
+            if (routingVendorChooser.hiddenByMenuRules(subProductId, hierarchyId, vendorName,
+                    productEntity.getName())) {
+                subProductMap.put("isVisible", false);
+                subProductMap.put("hiddenByRouting", true);
+            }
 
             subProductMap.put(
                     "maxAmount",
@@ -1915,6 +1940,10 @@ public class AuthController {
                     "isVisible",
                     productEntity.getIsVisible()
             );
+
+            if (RoutingVendorChooser.allHiddenByMenuRules(entry.getValue())) {
+                product.put("isVisible", false);
+            }
 
             product.put(
                     "subProducts",

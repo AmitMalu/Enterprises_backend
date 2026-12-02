@@ -68,6 +68,12 @@ public class InstantpayAepsTransactionServiceImpl implements InstantpayAepsTrans
     private VendorRoutingRepository vendorRoutingRepository;
 
     @Autowired
+    private com.scs.admin.service.routing.RoutingPathVendors routingPathVendors;
+
+    @Autowired
+    private com.scs.admin.service.routing.RoutingAttemptRecorder routingAttemptRecorder;
+
+    @Autowired
     private OperatorsRepository operatorsRepository;
 
 
@@ -120,6 +126,16 @@ public class InstantpayAepsTransactionServiceImpl implements InstantpayAepsTrans
                     vendorRoutingRepository.findBySubProductId(req.getSubProductId());
 
             Vendors vendor = CommonMethods.getVendors(vendorRouting);
+
+            // Payment Vendor Routing: AEPS stays on the vendor the retailer is onboarded with; routing can only
+            // allow or refuse it (on/off, amount, limits) before anything happens. Unchanged when routing does
+            // not apply.
+            com.scs.admin.service.routing.RoutingPathVendors.PathChoice pathChoice =
+                    routingPathVendors.forPaymentWithVendor(req.getSubProductId(), req.getRetailerId(),
+                            req.getAmount(), vendor, "AEPS cash withdrawal is not available for this account right now.");
+            if (pathChoice.refused()) {
+                return CommonResponse.error(400, pathChoice.refusal());
+            }
 
             VendorCredentials credentials =
                     vendorCredentialsRepository
@@ -218,6 +234,11 @@ public class InstantpayAepsTransactionServiceImpl implements InstantpayAepsTrans
 
             HttpEntity<String> entity = new HttpEntity<>(requestJson, headers);
 
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.started("TXN" + baseTxnId, req.getSubProductId(), req.getRetailerId(),
+                        req.getAmount(), pathChoice.routing());
+            }
+
             ResponseEntity<InstantpayCashWithdrawalResponseDto> response =
                     restTemplate.exchange(
                             url,
@@ -242,6 +263,9 @@ public class InstantpayAepsTransactionServiceImpl implements InstantpayAepsTrans
             );
 
             if (vendorResp == null || vendorResp.getData() == null) {
+                if (!pathChoice.useDefault()) {
+                    routingAttemptRecorder.finished("TXN" + baseTxnId, "FAILED", "Vendor returned empty response");
+                }
                 return CommonResponse.error(500, "Vendor returned empty response");
             }
 
@@ -249,6 +273,10 @@ public class InstantpayAepsTransactionServiceImpl implements InstantpayAepsTrans
                     vendorResp.getStatuscode(),
                     vendorResp.getOrderid()
             );
+
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.finished("TXN" + baseTxnId, vendorStatus, vendorResp.getStatus());
+            }
 
             String txnId;
             if ("SUCCESS".equalsIgnoreCase(vendorStatus)) {

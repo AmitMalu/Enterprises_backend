@@ -1,5 +1,7 @@
 package com.scs.admin.service.impl;
 
+import com.scs.admin.service.routing.RoutingAttemptRecorder;
+import com.scs.admin.service.routing.RoutingPathVendors;
 import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.scs.admin.dto.*;
@@ -42,6 +44,12 @@ public class BBPSServiceImpl implements BBPSService {
 
     @Autowired
     private VendorRoutingRepository vendorRoutingRepository;
+
+    @Autowired
+    private RoutingPathVendors routingPathVendors;
+
+    @Autowired
+    private RoutingAttemptRecorder routingAttemptRecorder;
 
     @Autowired
     private VendorCredentialsRepository vendorCredentialsRepository;
@@ -87,7 +95,9 @@ public class BBPSServiceImpl implements BBPSService {
 
         // Step 1: Get vendor credentials
         VendorRouting routing = vendorRoutingRepository.findBySubProductId(requestDTO.getSubProductId());
-        Vendors vendor = CommonMethods.getVendors(routing);
+        // This flow is written for A2Z: use the A2Z vendor (the default vendor when it is A2Z, as before).
+        Vendors vendor = routingPathVendors.forLookup(requestDTO.getSubProductId(),
+                CommonMethods.getVendors(routing), RoutingPathVendors.A2Z);
 
         VendorCredentials credentials = vendorCredentialsRepository
                 .findByVendorIdAndProductId(vendor.getId(), vendor.getProduct().getId())
@@ -130,7 +140,9 @@ public class BBPSServiceImpl implements BBPSService {
 
         // Step 1: Get vendor credentials
         VendorRouting routing = vendorRoutingRepository.findBySubProductId(requestDTO.getSubProductId());
-        Vendors vendor = CommonMethods.getVendors(routing);
+        // This flow is written for A2Z: use the A2Z vendor (the default vendor when it is A2Z, as before).
+        Vendors vendor = routingPathVendors.forLookup(requestDTO.getSubProductId(),
+                CommonMethods.getVendors(routing), RoutingPathVendors.A2Z);
 
         VendorCredentials credentials = vendorCredentialsRepository
                 .findByVendorIdAndProductId(vendor.getId(), vendor.getProduct().getId())
@@ -233,7 +245,16 @@ public class BBPSServiceImpl implements BBPSService {
             log.info("Generated baseTransactionId: {}", baseTransactionId);
 
             VendorRouting routing = vendorRoutingRepository.findBySubProductId(request.getSubProductId());
-            Vendors vendor = CommonMethods.getVendors(routing);
+
+            // Payment Vendor Routing: when it applies, the A2Z vendor of the account's routing (amount and
+            // limits checked before any debit); otherwise the default Vendor Routing exactly as before.
+            RoutingPathVendors.PathChoice pathChoice = routingPathVendors.forPayment(
+                    request.getSubProductId(), request.getRetailerId(), request.getAmount(), RoutingPathVendors.A2Z);
+            if (pathChoice.refused()) {
+                log.warn("Refused by routing before debit: {}", pathChoice.refusal());
+                return CommonResponse.error(400, pathChoice.refusal());
+            }
+            Vendors vendor = pathChoice.useDefault() ? CommonMethods.getVendors(routing) : pathChoice.vendor();
             log.info("Vendor selected: {}", vendor.getVendorName());
 
             VendorCredentials credentials = vendorCredentialsRepository
@@ -328,6 +349,11 @@ public class BBPSServiceImpl implements BBPSService {
 
             log.info("Wallet updated and charges processed for transactionId: {}", baseTransactionId);
 
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.started("TXN" + baseTransactionId, request.getSubProductId(),
+                        retailerId, request.getAmount(), pathChoice.routing());
+            }
+
             ResponseEntity<BillRechargeResponseDTO> response = restTemplate.exchange(
                     credentials.getBaseUrlUat() + "/v3/bill-recharge",
                     HttpMethod.POST,
@@ -339,6 +365,11 @@ public class BBPSServiceImpl implements BBPSService {
 
             if (billRechargeResponse == null) {
                 return CommonResponse.error(500, "No response from external API");
+            }
+
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.finished("TXN" + baseTransactionId, billRechargeResponse.getStatus(),
+                        billRechargeResponse.getMessage());
             }
 
             //BillRechargeResponseDTO apiResponse = new BillRechargeResponseDTO();

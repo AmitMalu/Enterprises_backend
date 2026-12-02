@@ -18,6 +18,8 @@ import com.scs.admin.response.PayoutStatusResponse;
 import com.scs.admin.service.*;
 import com.scs.admin.service.impl.SubProductsServiceImpl;
 import com.scs.admin.service.impl.TransactionEngineServiceImpl;
+import com.scs.admin.service.routing.RoutingAttemptRecorder;
+import com.scs.admin.service.routing.RoutingVendorChooser;
 import com.scs.admin.util.CommonMethods;
 import com.scs.admin.util.PayoutVendorFactory;
 import com.scs.admin.util.VimoPayCryptoUtil;
@@ -84,6 +86,12 @@ public class PayoutOrchestrator {
 
     @Autowired
     private SubProductsServiceImpl subProductsServiceImpl;
+
+    @Autowired
+    private RoutingVendorChooser routingVendorChooser;
+
+    @Autowired
+    private RoutingAttemptRecorder routingAttemptRecorder;
 
     @Transactional
     public CommonResponse<PayoutResponseDto> processPayout(SendPayoutRequest req, RequestHeaderMetaDto requestHeaderMetaDtoMeta) {
@@ -152,23 +160,59 @@ public class PayoutOrchestrator {
                     BigDecimal.valueOf(selectedScheme.getGross())
             );
 
-            // 3. Resolve Vendor Routing & Credentials
-            VendorRouting routing = vendorRoutingRepository.findBySubProductId(req.getSubProductId());
-            if (routing == null) {
-                log.error("[PROCESS PAYOUT ORCH] Vendor routing not found for subProductId={}", req.getSubProductId());
-                return new CommonResponse<>(404, "Vendor routing not found", null);
+            // 3. Resolve Vendor: Payment Vendor Routing when it applies to this account, otherwise the
+            //    default Vendor Routing exactly as before. Checked before any debit.
+            RoutingVendorChooser.Choice routingChoice =
+                    routingVendorChooser.choose(req.getSubProductId(), req.getRetailerId(), req.getAmount());
+            if (routingChoice.refused()) {
+                log.warn("[PROCESS PAYOUT ORCH] Refused by routing before debit: orderId={}, reason={}",
+                        orderId, routingChoice.refusal());
+                return new CommonResponse<>(400, routingChoice.refusal(), null);
             }
 
-            Vendors vendor = CommonMethods.getVendors(routing);
-            VendorCredentials credentials = vendorCredentialsRepository
-                    .findByVendorIdAndProductId(vendor.getId(), vendor.getProduct().getId())
-                    .orElseThrow(() -> new RuntimeException("Vendor credentials not found"));
+            Vendors vendor = null;
+            VendorCredentials credentials = null;
+            PayoutVendorService vendorService = null;
 
-            // 4. Get vendor bean
-            PayoutVendorService vendorService = vendorFactory.getVendor(vendor.getVendorName());
-            if (vendorService == null) {
-                log.error("[PROCESS PAYOUT ORCH] No vendor implementation for code={}", vendor.getVendorCode());
-                return new CommonResponse<>(500, "Vendor implementation not found", null);
+            if (routingChoice.useDefault()) {
+                VendorRouting routing = vendorRoutingRepository.findBySubProductId(req.getSubProductId());
+                if (routing == null) {
+                    log.error("[PROCESS PAYOUT ORCH] Vendor routing not found for subProductId={}", req.getSubProductId());
+                    return new CommonResponse<>(404, "Vendor routing not found", null);
+                }
+
+                vendor = CommonMethods.getVendors(routing);
+                Vendors defaultVendor = vendor;
+                credentials = vendorCredentialsRepository
+                        .findByVendorIdAndProductId(defaultVendor.getId(), defaultVendor.getProduct().getId())
+                        .orElseThrow(() -> new RuntimeException("Vendor credentials not found"));
+
+                // 4. Get vendor bean
+                vendorService = vendorFactory.getVendor(vendor.getVendorName());
+                if (vendorService == null) {
+                    log.error("[PROCESS PAYOUT ORCH] No vendor implementation for code={}", vendor.getVendorCode());
+                    return new CommonResponse<>(500, "Vendor implementation not found", null);
+                }
+            } else {
+                // Routing: the first vendor in order that has credentials and an implementation.
+                for (Vendors candidate : routingChoice.vendors()) {
+                    Optional<VendorCredentials> creds = vendorCredentialsRepository
+                            .findByVendorIdAndProductId(candidate.getId(), candidate.getProduct().getId());
+                    PayoutVendorService impl = vendorFactory.getVendor(candidate.getVendorName());
+                    if (creds.isPresent() && impl != null) {
+                        vendor = candidate;
+                        credentials = creds.get();
+                        vendorService = impl;
+                        break;
+                    }
+                    log.warn("[PROCESS PAYOUT ORCH] Routing vendor {} skipped: credentials={}, implementation={}",
+                            candidate.getVendorName(), creds.isPresent(), impl != null);
+                }
+                if (vendor == null) {
+                    log.error("[PROCESS PAYOUT ORCH] No routing vendor is ready for orderId={}", orderId);
+                    return new CommonResponse<>(503, "This service is not available right now. Please try again later.", null);
+                }
+                routingChoice = routingChoice.withVendor(vendor);
             }
 
             // 5. CENTRALIZED WALLET DEBIT (transaction engine)
@@ -205,6 +249,11 @@ public class PayoutOrchestrator {
 
             log.debug("[PROCESS PAYOUT ORCH] Wallet debited (PENDING) for retailer={}, amount={}", req.getRetailerId(), req.getAmount());
 
+            // Routing only: remember which vendor takes this payout (limits, status checks, Attempts list).
+            if (!routingChoice.useDefault()) {
+                routingAttemptRecorder.started(orderId, req.getSubProductId(), req.getRetailerId(), req.getAmount(), routingChoice);
+            }
+
             // 6. Call vendor-specific implementation (must return PayoutResponseDto)
             PayoutResponseDto vendorResp = vendorService.sendPayout(req, credentials, orderId, subProducts, walletType, requestHeaderMetaDtoMeta);
 
@@ -220,6 +269,10 @@ public class PayoutOrchestrator {
             }
 
             log.info("[PROCESS PAYOUT ORCH] Saved pending txn: {}, vendorStatus={}", orderId, vendorResp.getStatus());
+
+            if (!routingChoice.useDefault()) {
+                routingAttemptRecorder.finished(orderId, vendorResp.getStatus(), vendorResp.getMessage());
+            }
 
             // 8. Map vendor status to common HTTP-like status code
             int statusCode = mapVendorStatusToHttpCode(vendorResp.getStatus());
@@ -617,8 +670,8 @@ public class PayoutOrchestrator {
                 Products product = getProduct(productId);
                 SubProducts subProduct = getSubProduct(subProductIdStr);
 
-                // Resolve vendor and credentials
-                VendorCredentials credentials = getVendorCredentials(subProductIdStr);
+                // Resolve vendor and credentials (the vendor that took this payout when routing chose it)
+                VendorCredentials credentials = getVendorCredentials(subProductIdStr, orderId);
                 VendorStatusChecker statusChecker = getVendorStatusChecker(credentials);
 
                 if (statusChecker == null) {
@@ -642,6 +695,7 @@ public class PayoutOrchestrator {
 
                     // Process via transaction engine
                     transactionEngineServiceImpl.processTransaction(dto, vendorResponse.getStatus());
+                    routingAttemptRecorder.finished(orderId, vendorResponse.getStatus(), null);
                     log.info("[ORCH_SCHEDULER] Processed ORDER_ID={} with STATUS={}",
                             orderId, vendorResponse.getStatus());
                 }
@@ -710,6 +764,25 @@ public class PayoutOrchestrator {
                     log.error("SubProduct not found with ID: {}", subProductId);
                     return new RuntimeException("SubProduct not found with ID: " + subProductId);
                 });
+    }
+
+    /**
+     * Credentials of the vendor that took this payout: the vendor Payment Vendor Routing chose (saved in
+     * routing_attempts), or else the default Vendor Routing exactly as before.
+     */
+    private VendorCredentials getVendorCredentials(String subProductId, String orderId) {
+        Optional<String> routedVendorId = routingAttemptRecorder.routedVendorId(orderId);
+        if (routedVendorId.isPresent()) {
+            Optional<VendorCredentials> routed = vendorRepository.findById(routedVendorId.get())
+                    .flatMap(v -> vendorCredentialsRepository.findByVendorIdAndProductId(v.getId(), v.getProduct().getId()));
+            if (routed.isPresent()) {
+                log.debug("Using routed vendor {} for ORDER_ID={}", routedVendorId.get(), orderId);
+                return routed.get();
+            }
+            log.warn("Routed vendor {} for ORDER_ID={} has no credentials; using the default Vendor Routing",
+                    routedVendorId.get(), orderId);
+        }
+        return getVendorCredentials(subProductId);
     }
 
     private VendorCredentials getVendorCredentials(String subProductId) {

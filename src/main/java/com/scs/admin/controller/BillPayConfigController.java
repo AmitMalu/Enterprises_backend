@@ -18,6 +18,9 @@ import java.util.*;
 public class BillPayConfigController {
 
     @Autowired
+    private com.scs.admin.service.routing.RoutingVendorChooser routingVendorChooser;
+
+    @Autowired
     private VendorRoutingRepository vendorRoutingRepository;
 
     @Autowired
@@ -51,7 +54,8 @@ public class BillPayConfigController {
         Map<String, Object> response = new LinkedHashMap<>();
         response.put("statusCode", 200);
         response.put("message", "Service list fetched successfully");
-        response.put("vendorName", vendor.getVendorName());
+        response.put("vendorName",
+                routingVendorChooser.screenVendorNameForCurrentUser(req.getSubProductId(), vendor.getVendorName()));
         response.put("data", responseList);
 
         return response;
