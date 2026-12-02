@@ -1,5 +1,7 @@
 package com.scs.admin.orchestrator;
 
+import com.scs.admin.service.routing.RoutingAttemptRecorder;
+import com.scs.admin.service.routing.RoutingPathVendors;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.scs.admin.dto.RequestHeaderMetaDto;
 import com.scs.admin.entities.PgTransactionMapping;
@@ -36,6 +38,8 @@ public class PGOrchestrator {
     private final SchemeRepository schemeRepository;
     private final SchemeRateServiceImpl schemeRateServiceImpl;
     private final SubProductsServiceImpl subProductsServiceImpl;
+    private final RoutingPathVendors routingPathVendors;
+    private final RoutingAttemptRecorder routingAttemptRecorder;
 
     // CREATE ORDER
     public PgUnifiedOrderResponse initiate(PGCreateOrderCommand command, RequestHeaderMetaDto requestHeaderMetaDtoMeta) throws JsonProcessingException {
@@ -106,6 +110,18 @@ public class PGOrchestrator {
                     command.getSubProductId(),
                     vendorName);
 
+            // Payment Vendor Routing: the order stays on this PG vendor (each PG integration reads its own
+            // credentials); routing can only allow or refuse it (on/off, amount, limits) for this account.
+            // Unchanged when routing does not apply.
+            RoutingPathVendors.PathChoice pathChoice = routingPathVendors.forPaymentWithVendor(
+                    command.getSubProductId(), command.getInitiatedBy(),
+                    command.getAmount() == null ? null : java.math.BigDecimal.valueOf(command.getAmount()),
+                    routing.getRoutingPriority1(),
+                    "Payment collection is not available for this account right now.");
+            if (pathChoice.refused()) {
+                throw new IllegalArgumentException(pathChoice.refusal());
+            }
+
             PaymentGatewayInitiator initiator =
                     factory.get(vendorName);
 
@@ -113,6 +129,13 @@ public class PGOrchestrator {
 
             PgUnifiedOrderResponse response =
                     initiator.initiate(command, requestHeaderMetaDtoMeta);
+
+            if (!pathChoice.useDefault() && response != null && response.getOrderId() != null) {
+                routingAttemptRecorder.started(response.getOrderId(), command.getSubProductId(),
+                        command.getInitiatedBy(),
+                        command.getAmount() == null ? null : java.math.BigDecimal.valueOf(command.getAmount()),
+                        pathChoice.routing());
+            }
 
             log.info("PG initiate completed successfully for vendorName={}, subProductId={}",
                     vendorName,

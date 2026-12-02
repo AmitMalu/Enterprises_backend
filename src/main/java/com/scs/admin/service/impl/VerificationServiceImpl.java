@@ -47,6 +47,12 @@ public class VerificationServiceImpl implements VerificationService {
     private VendorRoutingRepository vendorRoutingRepository;
 
     @Autowired
+    private com.scs.admin.service.routing.RoutingPathVendors routingPathVendors;
+
+    @Autowired
+    private com.scs.admin.service.routing.RoutingAttemptRecorder routingAttemptRecorder;
+
+    @Autowired
     private VendorCredentialsRepository vendorCredentialsRepository;
 
     @Autowired
@@ -669,6 +675,15 @@ public class VerificationServiceImpl implements VerificationService {
                 );
             }
 
+            // Payment Vendor Routing: verification stays on this vendor (the code is written for it); routing
+            // can only allow or refuse it (on/off, limits) for this account. Unchanged when routing does not apply.
+            com.scs.admin.service.routing.RoutingPathVendors.PathChoice pathChoice =
+                    routingPathVendors.forPaymentWithVendor(subProduct.getId(), hierarchyId, grossAmount, vendor,
+                            "Bank verification is not available for this account right now.");
+            if (pathChoice.refused()) {
+                return ResponseEntity.ok(CommonResponse.error(400, pathChoice.refusal()));
+            }
+
             // 4. Prepare request
             HttpHeaders headers = new HttpHeaders();
             headers.setContentType(MediaType.APPLICATION_JSON);
@@ -680,6 +695,11 @@ public class VerificationServiceImpl implements VerificationService {
             String url = credentials.getBaseUrlUat() + "/v1/bank-verification/";
 
             // 5. Call API
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.started("TXN" + baseTransactionId, subProduct.getId(), hierarchyId,
+                        grossAmount, pathChoice.routing());
+            }
+
             ResponseEntity<BankVerificationResponse> response = restTemplate.postForEntity(
                     url,
                     requestEntity,
@@ -687,6 +707,12 @@ public class VerificationServiceImpl implements VerificationService {
             );
 
             BankVerificationResponse responseBody = response.getBody();
+
+            if (!pathChoice.useDefault()) {
+                boolean ok = responseBody != null && responseBody.getData() != null
+                        && responseBody.getStatus_code() == 200;
+                routingAttemptRecorder.finished("TXN" + baseTransactionId, ok ? "SUCCESS" : "FAILED", null);
+            }
             responseJson = objectMapper.writeValueAsString(responseBody);
 
             // 6. Save logs

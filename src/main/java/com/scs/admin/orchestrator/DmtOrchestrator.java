@@ -1,5 +1,8 @@
 package com.scs.admin.orchestrator;
 
+import com.scs.admin.service.routing.RoutingAttemptRecorder;
+import com.scs.admin.service.routing.RoutingPathVendors;
+import com.scs.admin.service.routing.RoutingVendorChooser;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.scs.admin.commons.CommonFunctions;
 import com.scs.admin.dto.*;
@@ -77,6 +80,15 @@ public class DmtOrchestrator {
     private VendorRoutingRepository vendorRoutingRepository;
 
     @Autowired
+    private RoutingVendorChooser routingVendorChooser;
+
+    @Autowired
+    private RoutingPathVendors routingPathVendors;
+
+    @Autowired
+    private RoutingAttemptRecorder routingAttemptRecorder;
+
+    @Autowired
     private VendorCredentialsRepository vendorCredentialsRepository;
 
     @Autowired
@@ -132,13 +144,28 @@ public class DmtOrchestrator {
             }
 
             // ===== VENDOR SELECTION =====
-            VendorRouting routing = vendorRoutingRepository.findBySubProductId(req.getSubProductId());
+            // Payment Vendor Routing when it applies to this account (its vendors in order, amount and limits
+            // checked); otherwise the default Vendor Routing exactly as before. The per-remitter monthly limit
+            // below still applies to every vendor.
+            RoutingVendorChooser.Choice routingChoice =
+                    routingVendorChooser.choose(req.getSubProductId(), req.getRetailerId(), req.getAmount());
+            if (routingChoice.refused()) {
+                return CommonResponse.error(400, routingChoice.refusal());
+            }
 
-            List<Vendors> vendors = List.of(
-                    routing.getRoutingPriority1(),
-                    routing.getRoutingPriority2(),
-                    routing.getRoutingPriority3()
-            );
+            List<Vendors> vendors;
+            if (routingChoice.useDefault()) {
+                VendorRouting routing = vendorRoutingRepository.findBySubProductId(req.getSubProductId());
+
+                // Empty priorities are skipped (List.of(...) fails on an empty Priority 2 or 3).
+                vendors = java.util.stream.Stream.of(
+                        routing.getRoutingPriority1(),
+                        routing.getRoutingPriority2(),
+                        routing.getRoutingPriority3()
+                ).filter(java.util.Objects::nonNull).toList();
+            } else {
+                vendors = routingChoice.vendors();
+            }
 
             Vendors selectedVendor = null;
             VendorCredentials credentials = null;
@@ -395,6 +422,15 @@ public class DmtOrchestrator {
 
             Vendors vendor = beneficiary.getVendor(); //  MAIN FIX
 
+            // Payment Vendor Routing: the transfer stays on the vendor chosen when the OTP was sent; routing can
+            // only allow or refuse it (amount, limits) before any debit. Unchanged when routing does not apply.
+            RoutingPathVendors.PathChoice pathChoice = routingPathVendors.forPaymentWithVendor(
+                    req.getSubProductId(), req.getRetailerId(), req.getAmount(), vendor,
+                    "This transfer cannot be completed right now. Please request the OTP again.");
+            if (pathChoice.refused()) {
+                return new CommonResponse<>(400, pathChoice.refusal(), null);
+            }
+
             vendorId = vendor.getId();
             req.setVendorName(vendor.getVendorName());  // used becoz to addusedlimit down on Succcesss
 
@@ -478,6 +514,11 @@ public class DmtOrchestrator {
             req.setLng(retailer.getLongitude());
 
             // 6. Call vendor-specific implementation (must return PayoutResponseDto)
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.started(orderId, req.getSubProductId(), req.getRetailerId(),
+                        req.getAmount(), pathChoice.routing());
+            }
+
             RemitterTransactionResponse remitterTransactionResponse = vendorService.processDmt(req, credentials, orderId, subProducts, walletType, latitude, longitude);
 
             // ================== VENDOR SUCCESS LOG ==================
@@ -537,6 +578,9 @@ public class DmtOrchestrator {
 
             log.info("[PROCESS PAYOUT ORCH] Saved pending txn: {}, vendorStatus={}", orderId, remitterTransactionResponse.getStatus());
             String vendorStatus = DmtResponseMapper.map(remitterTransactionResponse.getResponse_code(), remitterTransactionResponse.getMessage());
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.finished(orderId, vendorStatus, remitterTransactionResponse.getMessage());
+            }
             transactionEngineServiceImpl.processTransaction(dto, vendorStatus);
 
             if ("SUCCESS".equalsIgnoreCase(vendorStatus)) {

@@ -16,6 +16,8 @@ import com.scs.admin.service.DmtVendorService;
 import com.scs.admin.service.RechargeCallbackHandler;
 import com.scs.admin.service.RechargeVendorService;
 import com.scs.admin.service.impl.SubProductsServiceImpl;
+import com.scs.admin.service.routing.RoutingAttemptRecorder;
+import com.scs.admin.service.routing.RoutingVendorChooser;
 import com.scs.admin.util.CommonMethods;
 import com.scs.admin.util.DmtVendorFactory;
 import com.scs.admin.util.RechargeVendorFactory;
@@ -29,6 +31,7 @@ import org.springframework.transaction.annotation.Transactional;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.Map;
+import java.util.Optional;
 
 @Service
 @Slf4j
@@ -70,6 +73,15 @@ public class RechargeOrchestrator {
 
     @Autowired
     private SubProductsServiceImpl subProductsServiceImpl;
+
+    @Autowired
+    private RoutingVendorChooser routingVendorChooser;
+
+    @Autowired
+    private RoutingAttemptRecorder routingAttemptRecorder;
+
+    @Autowired
+    private com.scs.admin.repositories.VendorRepository vendorRepository;
 
 
     @Transactional
@@ -127,22 +139,57 @@ public class RechargeOrchestrator {
                 BigDecimal.valueOf(selectedScheme.getGross())
         );
 
-        // 3 Resolve Vendor Routing
-        VendorRouting routing =
-                vendorRoutingRepository.findBySubProductId(request.getSubProductId());
+        // 3 Resolve Vendor: Payment Vendor Routing when it applies to this account, otherwise the
+        //   default Vendor Routing exactly as before. Checked before any debit.
+        RoutingVendorChooser.Choice routingChoice =
+                routingVendorChooser.choose(request.getSubProductId(), request.getRetailerId(), request.getAmount());
+        if (routingChoice.refused()) {
+            log.warn("[PROCESS RECHARGE] Refused by routing before debit: orderId={}, reason={}",
+                    orderId, routingChoice.refusal());
+            throw new RuntimeException(routingChoice.refusal());
+        }
 
-        Vendors vendor = CommonMethods.getVendors(routing);
+        Vendors vendor = null;
+        VendorCredentials credentials = null;
+        RechargeVendorService vendorService = null;
 
-        VendorCredentials credentials =
-                vendorCredentialsRepository
-                        .findByVendorIdAndProductId(
-                                vendor.getId(),
-                                vendor.getProduct().getId())
-                        .orElseThrow(() -> new RuntimeException("Vendor credentials not found"));
+        if (routingChoice.useDefault()) {
+            VendorRouting routing =
+                    vendorRoutingRepository.findBySubProductId(request.getSubProductId());
 
-        // 4 Get vendor implementation
-        RechargeVendorService vendorService =
-                vendorFactory.getVendor(vendor.getVendorName());
+            vendor = CommonMethods.getVendors(routing);
+            Vendors defaultVendor = vendor;
+
+            credentials =
+                    vendorCredentialsRepository
+                            .findByVendorIdAndProductId(
+                                    defaultVendor.getId(),
+                                    defaultVendor.getProduct().getId())
+                            .orElseThrow(() -> new RuntimeException("Vendor credentials not found"));
+
+            // 4 Get vendor implementation
+            vendorService =
+                    vendorFactory.getVendor(vendor.getVendorName());
+        } else {
+            // Routing: the first vendor in order that has credentials and an implementation.
+            for (Vendors candidate : routingChoice.vendors()) {
+                Optional<VendorCredentials> creds = vendorCredentialsRepository
+                        .findByVendorIdAndProductId(candidate.getId(), candidate.getProduct().getId());
+                RechargeVendorService impl = vendorFactory.getVendor(candidate.getVendorName());
+                if (creds.isPresent() && impl != null) {
+                    vendor = candidate;
+                    credentials = creds.get();
+                    vendorService = impl;
+                    break;
+                }
+                log.warn("[PROCESS RECHARGE] Routing vendor {} skipped: credentials={}, implementation={}",
+                        candidate.getVendorName(), creds.isPresent(), impl != null);
+            }
+            if (vendor == null) {
+                throw new RuntimeException("This service is not available right now. Please try again later.");
+            }
+            routingChoice = routingChoice.withVendor(vendor);
+        }
 
         // 5 Debit wallet (PENDING)
         AbstractWalletAmountTable wallet =
@@ -177,7 +224,26 @@ public class RechargeOrchestrator {
                 selectedScheme.getOperatorName()
         );
 
-        return vendorService.recharge(request,orderId, credentials);
+        if (!routingChoice.useDefault()) {
+            routingAttemptRecorder.started(orderId, request.getSubProductId(), request.getRetailerId(),
+                    request.getAmount(), routingChoice);
+        }
+
+        RechargeResponse rechargeResponse;
+        try {
+            rechargeResponse = vendorService.recharge(request,orderId, credentials);
+        } catch (RuntimeException e) {
+            // The recharge is rolled back (no debit stays), so this try does not count toward routing limits.
+            if (!routingChoice.useDefault()) {
+                routingAttemptRecorder.finished(orderId, "NOT_PROCESSED", e.getMessage());
+            }
+            throw e;
+        }
+
+        if (!routingChoice.useDefault() && rechargeResponse != null) {
+            routingAttemptRecorder.finished(orderId, rechargeResponse.getStatus(), rechargeResponse.getMessage());
+        }
+        return rechargeResponse;
 
     }
 
@@ -210,11 +276,18 @@ public class RechargeOrchestrator {
 
         Vendors vendor = CommonMethods.getVendors(routing);
 
+        // The vendor that took this recharge when routing chose it; otherwise the default as before.
+        Vendors routedVendor = routedVendor(request.getTransactionRef());
+        if (routedVendor != null) {
+            vendor = routedVendor;
+        }
+        Vendors statusVendor = vendor;
+
         VendorCredentials credentials =
                 vendorCredentialsRepository
                         .findByVendorIdAndProductId(
-                                vendor.getId(),
-                                vendor.getProduct().getId())
+                                statusVendor.getId(),
+                                statusVendor.getProduct().getId())
                         .orElseThrow(() ->
                                 new RuntimeException("Vendor credentials not found"));
 
@@ -222,6 +295,16 @@ public class RechargeOrchestrator {
                 vendorFactory.getVendor(vendor.getVendorName());
 
         return vendorService.checkStatus(request, credentials);
+    }
+
+    /** The vendor routing chose for this transaction (saved in routing_attempts), or null. */
+    private Vendors routedVendor(String transactionRef) {
+        if (transactionRef == null) {
+            return null;
+        }
+        return routingAttemptRecorder.routedVendorId(transactionRef)
+                .flatMap(vendorRepository::findById)
+                .orElse(null);
     }
 
     public String checkStatusDb(RechargeRequest request) {

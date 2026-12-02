@@ -1,5 +1,7 @@
 package com.scs.admin.service.impl;
 
+import com.scs.admin.service.routing.RoutingAttemptRecorder;
+import com.scs.admin.service.routing.RoutingPathVendors;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
@@ -43,6 +45,12 @@ public class BillAvenueServiceImpl implements BillAvenueService {
 
     @Autowired
     private VendorRoutingRepository vendorRoutingRepository;
+
+    @Autowired
+    private RoutingPathVendors routingPathVendors;
+
+    @Autowired
+    private RoutingAttemptRecorder routingAttemptRecorder;
 
     @Autowired
     private BBPSRelatedTransactions bbpsRelatedTransactions;
@@ -250,7 +258,10 @@ public class BillAvenueServiceImpl implements BillAvenueService {
         VendorRouting routing =
                 vendorRoutingRepository.findBySubProductId(request.getSubProductId());
 
-        Vendors vendor = CommonMethods.getVendors(routing);
+        // This flow is written for Bill Avenue: use the Bill Avenue vendor (the default vendor when it is
+        // Bill Avenue, as before).
+        Vendors vendor = routingPathVendors.forLookup(request.getSubProductId(),
+                CommonMethods.getVendors(routing), RoutingPathVendors.BILL_AVENUE);
 
         vendorId = vendor.getId();
 
@@ -394,7 +405,10 @@ public class BillAvenueServiceImpl implements BillAvenueService {
         VendorRouting routing =
                 vendorRoutingRepository.findBySubProductId(request.getSubProductId());
 
-        Vendors vendor = CommonMethods.getVendors(routing);
+        // This flow is written for Bill Avenue: use the Bill Avenue vendor (the default vendor when it is
+        // Bill Avenue, as before).
+        Vendors vendor = routingPathVendors.forLookup(request.getSubProductId(),
+                CommonMethods.getVendors(routing), RoutingPathVendors.BILL_AVENUE);
 
         vendorId = vendor.getId();
 
@@ -527,7 +541,15 @@ public class BillAvenueServiceImpl implements BillAvenueService {
             VendorRouting routing =
                     vendorRoutingRepository.findBySubProductId(request.getSubProductId());
 
-            Vendors vendor = CommonMethods.getVendors(routing);
+            // Payment Vendor Routing: when it applies, the Bill Avenue vendor of the account's routing (amount
+            // and limits checked before any debit); otherwise the default Vendor Routing exactly as before.
+            RoutingPathVendors.PathChoice pathChoice = routingPathVendors.forPayment(
+                    request.getSubProductId(), request.getRetailerId(), amount, RoutingPathVendors.BILL_AVENUE);
+            if (pathChoice.refused()) {
+                log.warn("[PROCESS BILL PAYMENT] Refused by routing before debit: {}", pathChoice.refusal());
+                return CommonResponse.error(400, pathChoice.refusal());
+            }
+            Vendors vendor = pathChoice.useDefault() ? CommonMethods.getVendors(routing) : pathChoice.vendor();
 
             vendorId = vendor.getId();
 
@@ -671,6 +693,11 @@ public class BillAvenueServiceImpl implements BillAvenueService {
             RestTemplate restTemplate = new RestTemplate();
 
             // 6⃣ Call Vendor API
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.started("TXN" + baseTransactionId, request.getSubProductId(),
+                        request.getRetailerId(), amount, pathChoice.routing());
+            }
+
             String encryptedResponse =
                     restTemplate.postForObject(finalUrl, entity, String.class);
 
@@ -708,6 +735,10 @@ public class BillAvenueServiceImpl implements BillAvenueService {
                 txnStatus = "FAILED";
             }
             transaction.setTxnStatus(txnStatus);
+
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.finished("TXN" + baseTransactionId, txnStatus, vendorResponse.getResponseReason());
+            }
 
             String billerId = request.getBillerId();
 
@@ -870,7 +901,10 @@ public class BillAvenueServiceImpl implements BillAvenueService {
         VendorRouting routing =
                 vendorRoutingRepository.findBySubProductId(request.getSubProductId());
 
-        Vendors vendor = CommonMethods.getVendors(routing);
+        // This flow is written for Bill Avenue: use the Bill Avenue vendor (the default vendor when it is
+        // Bill Avenue, as before).
+        Vendors vendor = routingPathVendors.forLookup(request.getSubProductId(),
+                CommonMethods.getVendors(routing), RoutingPathVendors.BILL_AVENUE);
 
 
         ObjectMapper mapper = new ObjectMapper();

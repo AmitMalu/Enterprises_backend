@@ -36,6 +36,8 @@ public class AepsCashWithdrawalServiceImpl implements AepsCashWithdrawalService 
     @Autowired private SubProductsRepository subProductsRepository;
     @Autowired private RetailerRepository retailerRepository;
     @Autowired private VendorRoutingRepository vendorRoutingRepository;
+    @Autowired private com.scs.admin.service.routing.RoutingPathVendors routingPathVendors;
+    @Autowired private com.scs.admin.service.routing.RoutingAttemptRecorder routingAttemptRecorder;
     @Autowired private VendorCredentialsRepository vendorCredentialsRepository;
     @Autowired private AepsVendorFactory aepsVendorFactory;
     @Autowired private AepsCashWithdrawalRepository cashWithdrawalRepository;
@@ -93,6 +95,16 @@ public class AepsCashWithdrawalServiceImpl implements AepsCashWithdrawalService 
             // ================================
             VendorRouting routing = vendorRoutingRepository.findBySubProductId(req.getSubProductId());
             Vendors vendor = CommonMethods.getVendors(routing);
+
+            // Payment Vendor Routing: AEPS stays on the vendor the retailer is onboarded with; routing can only
+            // allow or refuse it (on/off, amount, limits) before anything happens. Unchanged when routing does
+            // not apply.
+            com.scs.admin.service.routing.RoutingPathVendors.PathChoice pathChoice =
+                    routingPathVendors.forPaymentWithVendor(req.getSubProductId(), req.getRetailerId(),
+                            req.getTransactionAmount(), vendor, "AEPS cash withdrawal is not available for this account right now.");
+            if (pathChoice.refused()) {
+                return new CommonResponse<>(400, pathChoice.refusal(), null);
+            }
 
             vendorId=vendor.getId();
 
@@ -160,8 +172,23 @@ public class AepsCashWithdrawalServiceImpl implements AepsCashWithdrawalService 
 
             String baseTxnId = orderId.replace("AEPS", "");
 
+            if (!pathChoice.useDefault()) {
+                routingAttemptRecorder.started("TXN" + baseTxnId, req.getSubProductId(), req.getRetailerId(),
+                        req.getTransactionAmount(), pathChoice.routing());
+            }
+
             CommonResponse<AepsCashWithdrawalResponse> vendorResp =
                     vendorService.processCashWithdrawal(req, credentials);
+
+            if (!pathChoice.useDefault()) {
+                String routedStatus = "FAILED";
+                if (vendorResp != null && vendorResp.getData() != null && vendorResp.getData().isStatus()
+                        && vendorResp.getData().getData() != null) {
+                    routedStatus = AepsResponseMapper.map(true, vendorResp.getData().getData().getResponseCode(),
+                            vendorResp.getData().getData().getBankRRN());
+                }
+                routingAttemptRecorder.finished("TXN" + baseTxnId, routedStatus, null);
+            }
 
 //            responseJson = objectMapper.writeValueAsString(vendorResp);
 

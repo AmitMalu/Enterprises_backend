@@ -22,6 +22,9 @@ public class BillPayConfigServiceImpl implements BillPayConfigService {
     private BillPayConfigRepository billPayConfigRepository;
 
     @Autowired
+    private com.scs.admin.service.routing.RoutingVendorChooser routingVendorChooser;
+
+    @Autowired
     private VendorRoutingRepository vendorRoutingRepository;
 
     @Override
@@ -47,7 +50,7 @@ public class BillPayConfigServiceImpl implements BillPayConfigService {
 
         // STEP 4: SQL Equivalent:
         // SELECT DISTINCT service_name FROM vendor_mapping WHERE vendor = :vendor
-        return billPayConfigRepository.findDistinctByVendor(vendor.getVendorName());
+        return billPayConfigRepository.findDistinctByVendor(screenVendor(subProductId, vendor));
     }
 
     @Override
@@ -64,7 +67,7 @@ public class BillPayConfigServiceImpl implements BillPayConfigService {
         Vendors vendor = CommonMethods.getVendors(routing);
 
         // STEP 3: Fetch provider list by vendor + serviceName
-        return billPayConfigRepository.findProviders(vendor.getVendorName(), serviceName);
+        return billPayConfigRepository.findProviders(screenVendor(subProductId, vendor), serviceName);
     }
 
 
@@ -82,9 +85,17 @@ public class BillPayConfigServiceImpl implements BillPayConfigService {
         Vendors vendor = CommonMethods.getVendors(routing);
 
         // STEP 3: Fetch raw config
-        return billPayConfigRepository.findRawConfig(vendor.getVendorName(), providerId);
+        return billPayConfigRepository.findRawConfig(screenVendor(subProductId, vendor), providerId);
     }
 
 
 
+
+    /**
+     * The vendor whose billers the logged-in retailer sees: Vendor 1 of their routing when Payment Vendor Routing
+     * applies to them, otherwise the default vendor exactly as before.
+     */
+    private String screenVendor(String subProductId, Vendors defaultVendor) {
+        return routingVendorChooser.screenVendorNameForCurrentUser(subProductId, defaultVendor.getVendorName());
+    }
 }

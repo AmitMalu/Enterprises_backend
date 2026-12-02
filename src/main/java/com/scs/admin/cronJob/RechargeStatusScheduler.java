@@ -16,6 +16,7 @@ import org.springframework.stereotype.Component;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.util.List;
+import java.util.Optional;
 
 @Slf4j
 @Component
@@ -45,6 +46,10 @@ public class RechargeStatusScheduler {
     private ProductsRepository productsRepository;
     @Autowired
     private SubProductsRepository subProductsRepository;
+    @Autowired
+    private com.scs.admin.service.routing.RoutingAttemptRecorder routingAttemptRecorder;
+    @Autowired
+    private com.scs.admin.repositories.VendorRepository vendorRepository;
 
     // Runs every 30 seconds
     @Transactional
@@ -85,7 +90,7 @@ public class RechargeStatusScheduler {
                 SubProducts subProduct = getSubProduct(subProductId);
 
                 // 7 Fetch vendor credentials
-                VendorCredentials credentials = getVendorCredentials(subProductId);
+                VendorCredentials credentials = getVendorCredentials(subProductId, txnRef);
 
                 RechargeVendorService vendorService =
                         vendorFactory.getVendor(credentials.getVendor().getVendorName());
@@ -120,6 +125,7 @@ public class RechargeStatusScheduler {
 
                     //  Call transaction engine
                     transactionEngineServiceImpl.processTransaction(dto, finalStatus);
+                    routingAttemptRecorder.finished(txnRef, finalStatus, null);
 
                     log.info("[RECHARGE_SCHEDULER] Processed TXN_REF={} STATUS={}",
                             txnRef, finalStatus);
@@ -243,6 +249,17 @@ public class RechargeStatusScheduler {
         return subProductsRepository.findById(subProductId)
                 .orElseThrow(() ->
                         new RuntimeException("SubProduct not found: " + subProductId));
+    }
+
+    /**
+     * Credentials of the vendor that took this recharge: the vendor Payment Vendor Routing chose (saved in
+     * routing_attempts), or else the default Vendor Routing exactly as before.
+     */
+    private VendorCredentials getVendorCredentials(String subProductId, String txnRef) {
+        Optional<VendorCredentials> routed = routingAttemptRecorder.routedVendorId(txnRef)
+                .flatMap(vendorRepository::findById)
+                .flatMap(v -> credentialsRepository.findByVendorIdAndProductId(v.getId(), v.getProduct().getId()));
+        return routed.orElseGet(() -> getVendorCredentials(subProductId));
     }
 
     private VendorCredentials getVendorCredentials(String subProductId) {
