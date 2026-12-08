@@ -23,6 +23,10 @@ public interface RoutingProfileRepository extends JpaRepository<RoutingProfile, 
     boolean nameTaken(@Param("subProductId") String subProductId, @Param("name") String name,
                       @Param("excludeId") Long excludeId);
 
+    /** Rows of [subProductId, number of routings]. */
+    @Query("SELECT p.subProduct.id, COUNT(p) FROM RoutingProfile p GROUP BY p.subProduct.id")
+    List<Object[]> countPerSubProduct();
+
     @Query("SELECT COUNT(pv) FROM RoutingProfileVendor pv WHERE pv.vendor.id = :vendorId "
             + "AND pv.profile.subProduct.id = :subProductId")
     long countVendorUse(@Param("subProductId") String subProductId, @Param("vendorId") String vendorId);

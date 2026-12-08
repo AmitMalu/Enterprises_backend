@@ -379,6 +379,225 @@ public class RoutingConfigService {
     }
 
     // =====================================================================
+    // Coverage: which accounts have a routing (read only)
+    // =====================================================================
+
+    private static final Map<String, String> TYPE_PLURAL = Map.of(
+            "RT", "retailers", "DT", "distributors", "PT", "partners", "SD", "super distributors", "WL", "white labels");
+
+    /** For every sub-product: its default vendors, how many routings it has, and per account type who is covered. */
+    @Transactional(readOnly = true)
+    public List<CoverageRow> coverage() {
+        Map<String, Long> totals = new LinkedHashMap<>();
+        for (String t : RoutingAccountDirectory.TYPES) {
+            totals.put(t, accounts.count(t));
+        }
+        Map<String, Map<String, Long>> covered = new HashMap<>();
+        for (Object[] r : assignmentRepository.countPerSubProductAndType()) {
+            covered.computeIfAbsent(String.valueOf(r[0]), k -> new HashMap<>()).put(String.valueOf(r[1]), (Long) r[2]);
+        }
+        Map<String, Long> routings = new HashMap<>();
+        for (Object[] r : profileRepository.countPerSubProduct()) {
+            routings.put(String.valueOf(r[0]), (Long) r[1]);
+        }
+        List<CoverageRow> out = new ArrayList<>();
+        List<SubProducts> all = subProductsRepository.findAll().stream()
+                .sorted(Comparator.comparing(SubProducts::getId)).toList();
+        for (SubProducts sp : all) {
+            Map<String, Long> c = covered.getOrDefault(sp.getId(), Map.of());
+            List<CoverageCount> counts = RoutingAccountDirectory.TYPES.stream()
+                    .map(t -> new CoverageCount(t, totals.get(t), Math.min(totals.get(t), c.getOrDefault(t, 0L))))
+                    .toList();
+            List<String> defaults = defaultVendors(sp.getId()).stream()
+                    .map(v -> v.getVendorName() + (Boolean.TRUE.equals(v.getActive()) ? "" : " (inactive)"))
+                    .toList();
+            out.add(new CoverageRow(sp.getId(), sp.getSubProductTitle(),
+                    sp.getProduct() == null ? "" : sp.getProduct().getName(), Boolean.TRUE.equals(sp.getIsActive()),
+                    defaults, routings.getOrDefault(sp.getId(), 0L), counts));
+        }
+        return out;
+    }
+
+    /** Accounts of one type that have no routing for this sub-product (they use the default Vendor Routing). */
+    @Transactional(readOnly = true)
+    public List<AccountOption> unassigned(String subProductId, String type) {
+        return accountOptions(subProductId, type).stream().filter(a -> a.routingId() == null).toList();
+    }
+
+    // =====================================================================
+    // First-time setup: a "Default" routing that copies the Vendor Routing master
+    // =====================================================================
+
+    /**
+     * For each chosen sub-product: links the vendors of the old Vendor Routing master (priority 1, 2, 3), creates a
+     * "&lt;sub-product&gt; - Default" routing with those vendors in the same order and no limits, and assigns every
+     * account of the chosen types that has no routing yet. Accounts that already have a routing, and existing
+     * routings, are never changed. With dryRun nothing is saved; the lines say what would happen.
+     */
+    @Transactional
+    public SeedResult seedDefaults(boolean dryRun, SeedRequest req) {
+        List<String> ids = req == null || req.subProductIds() == null ? List.of()
+                : req.subProductIds().stream().filter(s -> !isBlank(s)).map(String::trim).distinct().toList();
+        if (ids.isEmpty()) {
+            throw new IllegalArgumentException("Choose at least one sub-product");
+        }
+        List<String> types = req.accountTypes() == null || req.accountTypes().isEmpty()
+                ? RoutingAccountDirectory.TYPES
+                : req.accountTypes().stream().map(RoutingAccountDirectory::normalizeType).distinct().toList();
+        Map<String, List<RoutingAccountDirectory.Account>> byType = new HashMap<>();
+        for (String t : types) {
+            byType.put(t, accounts.list(t));
+        }
+        List<SubProducts> chosen = new ArrayList<>();
+        for (String id : ids) {
+            chosen.add(requireSubProduct(id));
+        }
+        List<String> lines = new ArrayList<>();
+        int[] counts = new int[3]; // links, routings, assignments
+        for (SubProducts sp : chosen) {
+            seedSubProduct(sp, types, byType, dryRun, lines, counts);
+        }
+        if (dryRun) {
+            lines.add("This is only a preview: nothing was saved.");
+        }
+        return new SeedResult(dryRun, lines, counts[0], counts[1], counts[2]);
+    }
+
+    private void seedSubProduct(SubProducts sp, List<String> types,
+                                Map<String, List<RoutingAccountDirectory.Account>> byType, boolean dryRun,
+                                List<String> lines, int[] counts) {
+        String label = sp.getSubProductTitle() + " (" + sp.getId() + ")";
+        List<Vendors> master = defaultVendors(sp.getId());
+        if (master.isEmpty()) {
+            lines.add(label + ": has no vendor in the Vendor Routing master, skipped.");
+            return;
+        }
+
+        // 1. the vendor links
+        List<Vendors> usable = new ArrayList<>();
+        for (Vendors v : master) {
+            if (!Boolean.TRUE.equals(v.getActive())) {
+                lines.add(label + ": " + v.getVendorName() + " is inactive, left out.");
+                continue;
+            }
+            if (v.getProduct() == null || sp.getProduct() == null
+                    || !Objects.equals(v.getProduct().getId(), sp.getProduct().getId())) {
+                lines.add(label + ": " + v.getVendorName() + " belongs to another product, left out.");
+                continue;
+            }
+            RoutingProductVendor link = linkRepository.findLink(sp.getId(), v.getId()).orElse(null);
+            if (link == null) {
+                counts[0]++;
+                lines.add(label + ": link vendor " + v.getVendorName());
+                if (!dryRun) {
+                    link = new RoutingProductVendor();
+                    link.setSubProduct(sp);
+                    link.setVendor(v);
+                    link.setEnabled(true);
+                    link.setCreatedBy(actor());
+                    linkRepository.save(link);
+                    audit(null, sp.getId(), "LINK_ADDED",
+                            v.getVendorName() + " → " + sp.getSubProductTitle() + " (set up defaults)");
+                }
+            } else if (!Boolean.TRUE.equals(link.getEnabled())) {
+                lines.add(label + ": " + v.getVendorName() + " is switched off in the Product Vendors tab, left out.");
+                continue;
+            }
+            usable.add(v);
+        }
+        if (usable.isEmpty()) {
+            lines.add(label + ": no default vendor can be used, skipped.");
+            return;
+        }
+
+        // 2. the default routing
+        String name = defaultRoutingName(sp);
+        RoutingProfile target = profileRepository.findAllWithVendors(sp.getId()).stream()
+                .filter(p -> p.getName().equalsIgnoreCase(name)).findFirst().orElse(null);
+        if (target != null) {
+            List<String> has = target.getVendors().stream()
+                    .filter(pv -> Boolean.TRUE.equals(pv.getEnabled()))
+                    .sorted(Comparator.comparing(RoutingProfileVendor::getPriority))
+                    .map(pv -> pv.getVendor().getId()).toList();
+            List<String> want = usable.stream().map(Vendors::getId).toList();
+            if (!has.equals(want)) {
+                lines.add(label + ": \"" + name + "\" already exists but its vendors are not the same as the Vendor "
+                        + "Routing master (" + usable.stream().map(Vendors::getVendorName).collect(Collectors.joining(" > "))
+                        + "), so no accounts were assigned to it. Fix it in the Routings tab, or assign accounts there.");
+                return;
+            }
+            lines.add(label + ": \"" + name + "\" already exists with the same vendors as the master"
+                    + (Boolean.TRUE.equals(target.getStatus()) ? "." : " (it is switched off, so its accounts use the default)."));
+        } else {
+            counts[1]++;
+            lines.add(label + ": create routing \"" + name + "\" with "
+                    + usable.stream().map(Vendors::getVendorName).collect(Collectors.joining(" > "))
+                    + " (same order as the Vendor Routing master, no limits)");
+            if (!dryRun) {
+                RoutingProfile p = new RoutingProfile();
+                p.setSubProduct(sp);
+                p.setName(name);
+                p.setStatus(true);
+                p.setCreatedBy(actor());
+                p.setUpdatedBy(actor());
+                List<RoutingVendorRequest> vendors = usable.stream()
+                        .map(v -> new RoutingVendorRequest(v.getId(), true, null, null, null, null, null, null, null, null))
+                        .toList();
+                applyVendors(p, sp, new RoutingRequest(sp.getId(), name, true, 0, 0, vendors));
+                target = profileRepository.save(p);
+                audit(target.getId(), sp.getId(), "ROUTING_CREATED", "Set up defaults: " + describe(target));
+            }
+        }
+
+        // 3. every account of the chosen types that has no routing for this sub-product
+        int assigned = 0;
+        List<String> parts = new ArrayList<>();
+        List<RoutingAssignment> rows = new ArrayList<>();
+        for (String t : types) {
+            Set<String> have = assignmentRepository.findBySubProductAndType(sp.getId(), t).stream()
+                    .map(RoutingAssignment::getAccountId).collect(Collectors.toSet());
+            List<RoutingAccountDirectory.Account> fresh = byType.getOrDefault(t, List.of()).stream()
+                    .filter(a -> !have.contains(a.id())).toList();
+            if (fresh.isEmpty()) {
+                continue;
+            }
+            assigned += fresh.size();
+            parts.add(fresh.size() + " " + TYPE_PLURAL.getOrDefault(t, t));
+            if (!dryRun && target != null) {
+                for (RoutingAccountDirectory.Account acc : fresh) {
+                    RoutingAssignment a = new RoutingAssignment();
+                    a.setProfile(target);
+                    a.setSubProduct(sp);
+                    a.setAccountType(t);
+                    a.setAccountId(acc.id());
+                    a.setCreatedBy(actor());
+                    rows.add(a);
+                }
+            }
+        }
+        if (assigned == 0) {
+            lines.add(label + ": every account of the chosen types already has a routing.");
+            return;
+        }
+        counts[2] += assigned;
+        lines.add(label + ": assign " + String.join(", ", parts) + " with no routing to \"" + name + "\"");
+        if (!dryRun && target != null) {
+            assignmentRepository.saveAll(rows);
+            audit(target.getId(), sp.getId(), "ACCOUNTS_ASSIGNED",
+                    "\"" + name + "\" (set up defaults): " + String.join(", ", parts));
+        }
+    }
+
+    private static String defaultRoutingName(SubProducts sp) {
+        String title = sp.getSubProductTitle() == null || sp.getSubProductTitle().isBlank()
+                ? sp.getId() : sp.getSubProductTitle().trim().replaceAll("\\s+", " ");
+        if (title.length() > 85) {
+            title = title.substring(0, 85).trim();
+        }
+        return title + " - Default";
+    }
+
+    // =====================================================================
     // History
     // =====================================================================
 
@@ -450,6 +669,24 @@ public class RoutingConfigService {
             log.warn("[ROUTING] Could not read default Vendor Routing for subProductId={}: {}", subProductId, e.getMessage());
         }
         return null;
+    }
+
+    /** The vendors of the old Vendor Routing master for this sub-product, priority 1, 2, 3 (no duplicates). */
+    List<Vendors> defaultVendors(String subProductId) {
+        List<Vendors> out = new ArrayList<>();
+        try {
+            VendorRouting vr = vendorRoutingRepository.findBySubProductId(subProductId);
+            if (vr != null) {
+                for (Vendors v : Arrays.asList(vr.getRoutingPriority1(), vr.getRoutingPriority2(), vr.getRoutingPriority3())) {
+                    if (v != null && out.stream().noneMatch(o -> o.getId().equals(v.getId()))) {
+                        out.add(v);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            log.warn("[ROUTING] Could not read default Vendor Routing for subProductId={}: {}", subProductId, e.getMessage());
+        }
+        return out;
     }
 
     private void applyVendors(RoutingProfile p, SubProducts sp, RoutingRequest req) {

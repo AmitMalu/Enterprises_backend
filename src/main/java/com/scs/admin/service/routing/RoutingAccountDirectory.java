@@ -55,6 +55,13 @@ public class RoutingAccountDirectory {
         return out;
     }
 
+    /** How many accounts of one type there are. */
+    @Transactional(readOnly = true)
+    public long count(String type) {
+        String t = normalizeType(type);
+        return em.createQuery("SELECT COUNT(e) FROM " + SOURCES.get(t)[0] + " e", Long.class).getSingleResult();
+    }
+
     /** Names for the given ids of one type (missing ids are left out). */
     @Transactional(readOnly = true)
     public Map<String, String> names(String type, Collection<String> ids) {
