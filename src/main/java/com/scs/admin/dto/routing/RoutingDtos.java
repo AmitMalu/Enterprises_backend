@@ -98,6 +98,24 @@ public final class RoutingDtos {
     public record MenuRulesRequest(String mode, List<AccountRef> accounts) {
     }
 
+    // ---- coverage (accounts without a routing) and first-time setup ----
+    /** For one account type: how many accounts there are and how many have a routing for the sub-product. */
+    public record CoverageCount(String type, long total, long withRouting) {
+    }
+
+    /** One sub-product: its default vendors (old Vendor Routing master), its routings and who is covered. */
+    public record CoverageRow(String subProductId, String subProductTitle, String productName, boolean active,
+                              List<String> defaultVendors, long routings, List<CoverageCount> counts) {
+    }
+
+    /** subProductIds: the sub-products to set up; accountTypes: RT, DT, PT, SD, WL (empty = all). */
+    public record SeedRequest(List<String> subProductIds, List<String> accountTypes) {
+    }
+
+    public record SeedResult(boolean dryRun, List<String> lines, int linksCreated, int routingsCreated,
+                             int accountsAssigned) {
+    }
+
     // ---- history ----
     public record AuditDto(Long id, Long routingId, String subProductId, String action, String actor,
                            String details, LocalDateTime at) {

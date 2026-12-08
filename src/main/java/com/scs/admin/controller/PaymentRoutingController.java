@@ -139,6 +139,25 @@ public class PaymentRoutingController {
         return ok(() -> service.simulate(subProductId, type, accountId, amount));
     }
 
+    // ---- coverage and first-time setup ----
+    @GetMapping("/coverage")
+    public ResponseEntity<CommonResponse<List<CoverageRow>>> coverage() {
+        return ok(service::coverage);
+    }
+
+    @GetMapping("/unassigned")
+    public ResponseEntity<CommonResponse<List<AccountOption>>> unassigned(@RequestParam String subProductId,
+                                                                          @RequestParam String type) {
+        return ok(() -> service.unassigned(subProductId, type));
+    }
+
+    /** dryRun=true (default) only previews; dryRun=false saves. */
+    @PostMapping("/seed-defaults")
+    public ResponseEntity<CommonResponse<SeedResult>> seedDefaults(@RequestParam(defaultValue = "true") boolean dryRun,
+                                                                   @RequestBody SeedRequest request) {
+        return ok(() -> service.seedDefaults(dryRun, request));
+    }
+
     // ---- engine ----
     @GetMapping("/engine")
     public ResponseEntity<CommonResponse<EngineStatus>> engine() {

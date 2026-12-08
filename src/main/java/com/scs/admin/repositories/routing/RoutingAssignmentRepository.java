@@ -27,6 +27,11 @@ public interface RoutingAssignmentRepository extends JpaRepository<RoutingAssign
     @Query("SELECT a.profile.id, COUNT(a) FROM RoutingAssignment a GROUP BY a.profile.id")
     List<Object[]> countPerProfile();
 
+    /** Rows of [subProductId, accountType, count]. */
+    @Query("SELECT a.subProduct.id, a.accountType, COUNT(a) FROM RoutingAssignment a "
+            + "GROUP BY a.subProduct.id, a.accountType")
+    List<Object[]> countPerSubProductAndType();
+
     @Query("SELECT COUNT(a) FROM RoutingAssignment a WHERE a.profile.id = :profileId")
     long countByProfile(@Param("profileId") Long profileId);
 }
