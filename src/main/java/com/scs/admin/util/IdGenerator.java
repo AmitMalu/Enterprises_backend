@@ -166,8 +166,46 @@ public class IdGenerator {
         return String.format("%s%03d", prefix, nextId);
     }
 
+    /**
+     * Next employee code, for example SCS-EMP-00001. One running number for the whole company: the
+     * department is not part of the code, so the code stays correct when an employee changes department.
+     * Must be called inside the transaction that saves the employee (the tracker row is locked), and a
+     * number is never reused, even after the employee leaves.
+     */
+    public String generateEmployeeCode() {
+        final String entityType = "Employee";
+        final String abbreviation = "SCS";
 
+        List<Integer> lastIdList = entityManager.createNativeQuery(
+                        "SELECT last_id FROM id_tracker WHERE entity_type = :entityType AND abbreviation = :abbr FOR UPDATE")
+                .setParameter("entityType", entityType)
+                .setParameter("abbr", abbreviation)
+                .getResultList();
 
+        int nextId = lastIdList.isEmpty() ? 1 : lastIdList.get(0) + 1;
+
+        if (lastIdList.isEmpty()) {
+            entityManager.createNativeQuery(
+                            "INSERT INTO id_tracker (entity_type, abbreviation, last_id) VALUES (:entityType, :abbr, :nextId)")
+                    .setParameter("entityType", entityType)
+                    .setParameter("abbr", abbreviation)
+                    .setParameter("nextId", nextId)
+                    .executeUpdate();
+        } else {
+            entityManager.createNativeQuery(
+                            "UPDATE id_tracker SET last_id = :nextId WHERE entity_type = :entityType AND abbreviation = :abbr")
+                    .setParameter("nextId", nextId)
+                    .setParameter("entityType", entityType)
+                    .setParameter("abbr", abbreviation)
+                    .executeUpdate();
+        }
+
+        return formatEmployeeCode(nextId);
+    }
+
+    public static String formatEmployeeCode(int number) {
+        return String.format("SCS-EMP-%05d", number);
+    }
 
 }
 

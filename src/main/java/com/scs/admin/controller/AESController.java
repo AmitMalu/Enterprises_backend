@@ -6,7 +6,9 @@ import com.scs.admin.entities.UserDetails;
 import com.scs.admin.repositories.UserDetailsRepository;
 
 import com.scs.admin.request.TokenGenerationRequest;
+import com.scs.admin.service.impl.ShiftPolicyService;
 import com.scs.admin.util.AESEncryptionUtil;
+import com.scs.admin.util.TokenPayload;
 
 import jakarta.annotation.PostConstruct;
 import lombok.extern.slf4j.Slf4j;
@@ -63,6 +65,9 @@ public class AESController {
 
 	@Autowired
 	private AESEncryptionUtil aesEncryptionUtil;
+
+	@Autowired
+	private ShiftPolicyService shiftPolicyService;
 
 	@PostConstruct
 	public void init() {
@@ -174,10 +179,17 @@ public class AESController {
 						.body(Map.of("error", "Invalid credentials"));
 			}
 
-			// 5 Build payload
+			// Employees can only get a token during their shift (this route has no OTP step, so it needs its own check)
+			Optional<ShiftPolicyService.Access> shiftAccess = shiftPolicyService.checkUser(user);
+			if (shiftAccess.isPresent() && !shiftAccess.get().allowed()) {
+				return ResponseEntity.status(HttpStatus.FORBIDDEN)
+						.body(Map.of("error", shiftAccess.get().message()));
+			}
+
+			// 5 Build payload: 1 hour, or less at the end of an employee's shift; the hierarchy id is bound into it
 			long currentTime = System.currentTimeMillis();
-			long expirationTime = currentTime + 3600_000L;
-			String payload = currentTime + "/" + expirationTime + "/" + user.getMobileNumber();
+			long expirationTime = shiftPolicyService.capTokenExpiry(user, currentTime + 3600_000L);
+			String payload = TokenPayload.build(currentTime, expirationTime, user.getMobileNumber(), user.getHierarchyId());
 
 			// 6 Encrypt payload
 			IvParameterSpec tokenIv = aesEncryptionUtil.generateIv();
