@@ -195,6 +195,60 @@ public class ShivSmsService {
     }
 
 
+    /**
+     * Sends an already built text through the gateway of the given credentials row, with the given DLT template id.
+     * The text must match the registered template. What is written to the SMS log hides the text and the gateway
+     * password, because the text can hold a temporary password.
+     *
+     * @return the gateway answer, or "FAILED"
+     */
+    public String sendTemplatedSms(SmsCredentialsMaster config, String mobileNumber, String message,
+                                   String dltTemplateId, String logLabel) {
+        LocalDateTime requestTime = LocalDateTime.now();
+        String logged = logLabel + " to " + maskMobile(mobileNumber);
+        try {
+            String url = config.getBaseUrl()
+                    + "?user=" + config.getUsername()
+                    + "&password=" + config.getPassword()
+                    + "&senderid=" + config.getSenderId()
+                    + "&channel=Trans"
+                    + "&DCS=0"
+                    + "&flashsms=0"
+                    + "&number=91" + mobileNumber
+                    + "&text=" + URLEncoder.encode(message, StandardCharsets.UTF_8)
+                    + "&route=" + config.getRoute()
+                    + "&Peid=" + config.getPeId()
+                    + "&DLTTemplateId=" + dltTemplateId;
+
+            HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(10_000);
+            conn.setReadTimeout(10_000);
+
+            StringBuilder response = new StringBuilder();
+            try (BufferedReader in = new BufferedReader(new InputStreamReader(conn.getInputStream()))) {
+                String line;
+                while ((line = in.readLine()) != null) {
+                    response.append(line);
+                }
+            }
+
+            commonFunctions.saveSmsLogs(requestTime, logged, LocalDateTime.now(), response.toString(), null);
+            return response.toString();
+
+        } catch (Exception e) {
+            commonFunctions.saveSmsLogs(requestTime, logged, LocalDateTime.now(), "FAILED: " + e.getMessage(), null);
+            return "FAILED";
+        }
+    }
+
+    private static String maskMobile(String mobileNumber) {
+        if (mobileNumber == null || mobileNumber.length() < 4) {
+            return "****";
+        }
+        return "******" + mobileNumber.substring(mobileNumber.length() - 4);
+    }
+
     public String sendFundReversalOtpSms(
             SmsCredentialsMaster config,
             String mobileNumber,

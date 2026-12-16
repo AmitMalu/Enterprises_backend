@@ -13,7 +13,9 @@ import com.scs.admin.entities.product.Products;
 import com.scs.admin.repositories.*;
 import com.scs.admin.response.CommonResponse;
 import com.scs.admin.service.AuthService;
+import com.scs.admin.service.impl.ShiftPolicyService;
 import com.scs.admin.util.AESEncryptionUtil;
+import com.scs.admin.util.TokenPayload;
 import com.scs.admin.util.CommonMethods;
 import com.scs.admin.util.OtpUtil;
 import com.scs.admin.util.RsaUtil;
@@ -52,6 +54,10 @@ public class AuthController {
     /** Fixed OTP for demo accounts only; random OTP for everyone else (see DemoOtpProvider). */
     @Autowired
     private com.scs.admin.util.DemoOtpProvider demoOtpProvider;
+
+    /** Shift / weekly-off / status rules for employees (Admin Users with an employee profile). */
+    @Autowired
+    private ShiftPolicyService shiftPolicyService;
 
     private boolean isAllowedLoginDomain(String url) {
         return url != null && allowedLoginDomains.stream()
@@ -465,6 +471,13 @@ public class AuthController {
 
         resetFailedAttempts(user);
         log.debug("Failed attempts reset for user ID: {}", user.getHierarchyId());
+
+        // Employees can only log in during their shift; checked after the password so the message is not shown to strangers
+        Optional<ShiftPolicyService.Access> shiftAccess = shiftPolicyService.checkUser(user);
+        if (shiftAccess.isPresent() && !shiftAccess.get().allowed()) {
+            log.warn("Login refused outside shift for user ID: {} - {}", user.getHierarchyId(), shiftAccess.get().message());
+            return buildErrorResponse(requestJson, requestTime, 403, shiftAccess.get().message());
+        }
 
         String otp = generateOtpForUser(user);
         log.debug("OTP generated for user ID: {}", user.getHierarchyId());
@@ -1240,6 +1253,13 @@ public class AuthController {
 
         log.info("OTP verified successfully for user ID: {}", user.getHierarchyId());
 
+        // 2b. Employees can only log in during their shift (the same rule as at password check)
+        Optional<ShiftPolicyService.Access> shiftAccess = shiftPolicyService.checkUser(user);
+        if (shiftAccess.isPresent() && !shiftAccess.get().allowed()) {
+            log.warn("Login refused outside shift for user ID: {} - {}", user.getHierarchyId(), shiftAccess.get().message());
+            return ResponseEntity.ok(new CommonResponse<>(403, shiftAccess.get().message(), null));
+        }
+
         // 3. Generate salt + IV
         String saltBase64 = aesEncryptionUtil.generateRandomSalt();
         IvParameterSpec ivSpec = aesEncryptionUtil.generateIv();
@@ -1251,8 +1271,10 @@ public class AuthController {
 
         // create token payload (whatever you want inside)
         long now = System.currentTimeMillis();
-        long exp = now + 3600_000L; // 1 hour expiry
-        String payload = now + "/" + exp + "/" + user.getMobileNumber();
+        // 1 hour, or less when the user is an employee whose shift ends sooner
+        long exp = shiftPolicyService.capTokenExpiry(user, now + 3600_000L);
+        // the hierarchy id is put inside the encrypted part so AESFilter can check the plain-text prefix against it
+        String payload = TokenPayload.build(now, exp, user.getMobileNumber(), user.getHierarchyId());
 
         // encrypt payload
         String encryptedToken = aesEncryptionUtil.encrypt(payload, secretKey, ivSpec);
@@ -1274,6 +1296,8 @@ public class AuthController {
         responseMap.put("hierarchyId", user.getHierarchyId());
         responseMap.put("mobileNumber", user.getMobileNumber());
         responseMap.put("emailId", user.getEmailId());
+        // true while the user still has the temporary password an admin generated: the portal sends them to change it
+        responseMap.put("mustChangePassword", Boolean.TRUE.equals(user.getMustChangePassword()));
 
         String hierarchyCode = user.getHierarchyCode();
         log.debug("Resolving role for hierarchyCode: {}", hierarchyCode);
@@ -2142,6 +2166,7 @@ public class AuthController {
 
         String hashedPassword = passwordEncoder.encode(loginRequestDto.getNewPassword());
         user.setLoginPassword(hashedPassword);
+        user.setMustChangePassword(false);
         userDetailsRepository.save(user);
 
         log.info("Password updated successfully for user ID: {}", user.getHierarchyId());
@@ -2568,9 +2593,9 @@ public class AuthController {
                     baseSecret, saltBytes, iterations, keyLength);
 
             long now = System.currentTimeMillis();
-            long exp = now + 3600_000L;
+            long exp = shiftPolicyService.capTokenExpiry(user, now + 3600_000L);
 
-            String payload = now + "/" + exp + "/" + user.getMobileNumber();
+            String payload = TokenPayload.build(now, exp, user.getMobileNumber(), user.getHierarchyId());
 
             String encryptedToken =
                     aesEncryptionUtil.encrypt(payload, secretKey, ivSpec);
@@ -2898,9 +2923,9 @@ public class AuthController {
                     baseSecret, saltBytes, iterations, keyLength);
 
             long now = System.currentTimeMillis();
-            long exp = now + 3600_000L;
+            long exp = shiftPolicyService.capTokenExpiry(user, now + 3600_000L);
 
-            String payload = now + "/" + exp + "/" + user.getMobileNumber();
+            String payload = TokenPayload.build(now, exp, user.getMobileNumber(), user.getHierarchyId());
 
             String encryptedToken =
                     aesEncryptionUtil.encrypt(payload, secretKey, ivSpec);

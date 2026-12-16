@@ -104,6 +104,10 @@ public class UserDetails {
     @Column(name = "is_blocked")
     private Boolean isBlocked;
 
+    /** True while the user still has the temporary password an admin generated; cleared when they set their own. */
+    @Column(name = "must_change_password")
+    private Boolean mustChangePassword = false;
+
     @Column(name = "permission")
     private String permission;
 

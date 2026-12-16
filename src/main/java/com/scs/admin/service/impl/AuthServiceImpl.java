@@ -231,6 +231,7 @@ public class AuthServiceImpl implements AuthService {
         // Save new password
         String encodedPassword = passwordEncoder.encode(request.getNewPassword());
         user.setLoginPassword(encodedPassword);
+        user.setMustChangePassword(false); // the user chose their own password, so the temporary one is gone
         userDetailsRepository.save(user);
         log.info("Password changed successfully for MobileNumber={}", user.getMobileNumber());
 
@@ -280,6 +281,7 @@ public class AuthServiceImpl implements AuthService {
         // Save new password
         String encodedPassword = passwordEncoder.encode(request.getNewPassword());
         user.setLoginPassword(encodedPassword);
+        user.setMustChangePassword(false); // the user chose their own password, so the temporary one is gone
         userDetailsRepository.save(user);
         log.info("[Change password Admin] Password changed successfully for MobileNumber={}", user.getMobileNumber());
 

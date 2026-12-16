@@ -2,7 +2,9 @@ package com.scs.admin.config;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.scs.admin.response.CommonResponse;
+import com.scs.admin.service.impl.EmployeeSessionGuard;
 import com.scs.admin.util.AESEncryptionUtil;
+import com.scs.admin.util.TokenPayload;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -39,6 +41,17 @@ public class AESFilter extends OncePerRequestFilter {
 	@Value("${app.security.base-secret}")
 	private String baseSecret;
 
+	/**
+	 * Tokens issued before the hierarchy id was put inside them are still accepted while this is true, so nobody is
+	 * logged out during the deploy. Set app.security.allow-legacy-token=false once all old tokens have expired
+	 * (tokens last 1 hour) to close the gap completely.
+	 */
+	@Value("${app.security.allow-legacy-token:true}")
+	private boolean allowLegacyToken;
+
+	@Autowired
+	private EmployeeSessionGuard employeeSessionGuard;
+
 	@Value("${app.security.pbkdf2-iterations}")
 	private int iterations;
 
@@ -69,12 +82,35 @@ public class AESFilter extends OncePerRequestFilter {
 				try {
 					log.info("Decrypting token...");
 					String decryptedCreds = this.decryptToken(token);
-					String[] creds = decryptedCreds.split("/");
-					String tokenGenerationTimestampStr = creds[0];
-					String expirationTimestampStr = creds[1];
-					if (this.isTokenExpired(tokenGenerationTimestampStr, expirationTimestampStr)) {
+					TokenPayload.Parsed payload = TokenPayload.parse(decryptedCreds);
+					if (this.isTokenExpired(String.valueOf(payload.issuedAt()), String.valueOf(payload.expiresAt()))) {
 						log.error("Unauthorized access - Token expired");
 						this.sendErrorResponse(response, 401, "Token is expired.");
+						return;
+					}
+
+					// The plain-text prefix of the token (hierarchyId|...) is what the controllers trust to know
+					// who is calling, so it has to be the one the server put inside the encrypted part.
+					String headerHierarchyId = token.split("\\|", 4)[0];
+					if (payload.isLegacy()) {
+						if (!allowLegacyToken) {
+							log.warn("Unauthorized access - legacy token without a bound hierarchy id");
+							this.sendErrorResponse(response, 401, "Session is outdated. Please log in again.");
+							return;
+						}
+					} else if (!payload.hierarchyId().equals(headerHierarchyId)) {
+						log.warn("Unauthorized access - token prefix does not match the token content");
+						this.sendErrorResponse(response, 401, "Invalid token.");
+						return;
+					}
+
+					request.setAttribute(TokenPayload.BOUND_REQUEST_ATTRIBUTE, !payload.isLegacy());
+
+					// An employee whose shift has ended, or who was deactivated, is logged out within a minute.
+					String sessionDenial = employeeSessionGuard.denialReason(headerHierarchyId);
+					if (sessionDenial != null) {
+						log.warn("Employee session refused for {}: {}", headerHierarchyId, sessionDenial);
+						this.sendErrorResponse(response, 401, sessionDenial);
 						return;
 					}
 
